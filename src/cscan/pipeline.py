@@ -6,13 +6,15 @@ Contract
     Empty model.
 
 ``Pipeline.ingest(rows) -> {"accepted": int, "rejected": int}``
-    Normalises a batch and folds the observations into the index.
+    Normalises a batch once and folds the accepted observations into the
+    index.  Refused rows never touch the index or the snapshot.
 
 ``Pipeline.query(rows) -> [hit, ...]``
-    Returns one decision per query row.
+    Returns one decision per valid query row; malformed query rows are
+    skipped and counted as ``queries_rejected``.
 
 ``Pipeline.snapshot() -> bytes``
-    One byte string for the whole model state.
+    One compact, order-independent byte string for the whole model state.
 
 ``Pipeline.metrics() -> dict``
     Counter mapping.
@@ -27,7 +29,7 @@ Contract
 
 from __future__ import annotations
 
-import json
+import struct
 
 from . import cache as cache_module
 from . import index as index_module
@@ -36,6 +38,7 @@ from . import query as query_module
 from . import report as report_module
 
 HEADER = b"CNP1"
+_VERSION = 2
 
 
 class Pipeline:
@@ -57,36 +60,61 @@ class Pipeline:
 
     def ingest(self, rows):
         rows = list(rows)
-        for raw in rows:
-            try:
-                ingest.normalize_record(raw, self._meter)
-            except ingest.Rejected:
-                pass
         batch = ingest.ingest_batch(rows, self._meter)
-        for raw in rows:
-            self._index.add(raw, self._meter)
+        # The index is about to grow: every cached counter would go stale.
+        self._cache.clear()
+        for record in batch["accepted"]:
+            self._index.add(record, self._meter)
         ingest.bump(self._meter, "rows_seen", len(rows))
         ingest.bump(self._meter, "accepted", len(batch["accepted"]))
-        return {"accepted": len(batch["accepted"]), "rejected": len(batch["rejected"])}
+        ingest.bump(self._meter, "rejected", len(batch["rejected"]))
+        return {"accepted": len(batch["accepted"]),
+                "rejected": len(batch["rejected"])}
 
     def query(self, rows):
         rows = list(rows)
-        self._hits = query_module.decide(self._index, self._cache, rows, self._meter)
+        self._hits = query_module.decide(self._index, self._cache,
+                                         rows, self._meter)
+        answered = len(self._hits)
         ingest.bump(self._meter, "queries_seen", len(rows))
-        ingest.bump(self._meter, "queries_answered", len(rows))
+        ingest.bump(self._meter, "queries_answered", answered)
         return self._hits
 
     def metrics(self):
         return dict(self._meter)
 
     def snapshot(self):
-        payload = {"records": self._index.records,
-                   "cache": self._cache.entries()}
-        return HEADER + json.dumps(payload, ensure_ascii=False,
-                                   separators=(",", ":")).encode("utf-8")
+        """Index cells plus the cache residents, both order independent."""
+        index_blob = self._index.encode_payload()
+        cache_blob = self._cache.encode_payload()
+        return HEADER + struct.pack(
+            "<III", _VERSION, len(index_blob), len(cache_blob)
+        ) + index_blob + cache_blob
+
+    @classmethod
+    def restore(cls, data):
+        """Inverse of :meth:`snapshot`; returns an empty-history pipeline."""
+        if not data.startswith(HEADER):
+            raise ValueError("bad snapshot header")
+        offset = len(HEADER)
+        version, index_len, cache_len = struct.unpack_from("<III", data, offset)
+        offset += 12
+        if version != _VERSION:
+            raise ValueError("unsupported snapshot version %d" % version)
+        index_blob = data[offset:offset + index_len]
+        offset += index_len
+        cache_blob = data[offset:offset + cache_len]
+        if offset + cache_len != len(data):
+            raise ValueError("trailing bytes in snapshot")
+        pipe = cls()
+        pipe._index = index_module.Index.decode_payload(index_blob)
+        pipe._cache = cache_module.Cache.decode_payload(cache_blob, pipe._index)
+        return pipe
 
     def report(self, truth=None):
-        return report_module.build(self._hits, truth, self._meter)
+        return report_module.build(self._hits, truth, self._meter,
+                                   entries=self._index.entries(),
+                                   snapshot=self.snapshot())
 
 
 def run(rows, queries, truth=None):
@@ -94,5 +122,9 @@ def run(rows, queries, truth=None):
     pipe = Pipeline()
     pipe.ingest(rows)
     hits = pipe.query(queries)
-    summary = report_module.build(hits, truth, pipe.metrics())
-    return {"decisions": hits, "report": summary, "snapshot": pipe.snapshot()}
+    snapshot = pipe.snapshot()
+    summary = report_module.build(hits, truth, pipe.metrics(),
+                                  entries=pipe.index.entries(),
+                                  snapshot=snapshot)
+    return {"decisions": hits, "report": summary,
+            "snapshot": snapshot, "bytes": len(snapshot)}
