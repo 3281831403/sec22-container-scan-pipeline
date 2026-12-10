@@ -3,18 +3,19 @@
 Contract
 --------
 ``FAMILIES``
-    Ordered tuple of attribute families: the observed attributes followed by
-    ``band``, a bucket derived from ``score``.
+    Ordered tuple of attribute families: the four observed attributes
+    followed by ``band``, a bucket derived from ``score``.
 
 ``band_of(score) -> str`` and ``key_of(family, record) -> str``
     Map a canonical observation to the value used for one family.
 
 ``Index.add(record, meter=None) -> None``
-    Fold one canonical record into the counters.
+    Fold one canonical record into the counters.  Each record touches one
+    cell per family and costs one ``index_ops`` unit per family.
 
 ``Index.examine(family, value, meter=None) -> {"n": int, "f": int}``
-    Sighting and confirmed counts for that key, ``{"n": 0, "f": 0}`` when the
-    key was never seen.
+    Sighting and confirmed counts for that key, ``{"n": 0, "f": 0}`` when
+    the key was never seen.  Costs one ``index_probes`` unit.
 
 ``Index.prior() -> float``
     Baseline confirmed rate for the scoring model.
@@ -23,19 +24,22 @@ Contract
     Current footprint of the counters.
 
 ``Index.dump() -> bytes`` / ``Index.load(data) -> Index``
-    Encoding of the counters together with the rows they came from.
+    Encoding of the counters.  The encoding is sorted, so it does not
+    depend on the order the records arrived in, and ``load`` restores the
+    counters item for item.  The raw records are kept in memory only, so
+    the encoding stays small; ``Index.version`` grows on every ``add`` so
+    that derived views (cache, scoring model) can tell the index moved.
 """
 
 from __future__ import annotations
 
 import json
 
-from .ingest import F1, F2, bump, normalize_record
+from .ingest import F1, F2, F3, F4, bump
 
-FAMILIES = (F1, F2, "band")
-FIELD = {F1: F1, F2: F2}
+FAMILIES = (F1, F2, F3, F4, "band")
+FIELD = {F1: F1, F2: F2, F3: F3, F4: F4}
 SCORE_BANDS = (40, 70, 90)
-BUILD_FAMILIES = (F1, F2)
 HEADER = b"CNX2"
 
 
@@ -60,29 +64,26 @@ class Index:
     def __init__(self):
         self._stats = {}
         self.records = []
+        self.version = 0
 
     def add(self, record, meter=None):
         self.records.append(record)
-        bump(meter, "index_ops", 8)
-        try:
-            row = normalize_record(record)
-        except Exception:
-            row = record
-        label = row.get("label")
+        self.version += 1
+        label = record.get("label", 0)
         if not isinstance(label, int) or isinstance(label, bool):
             label = 0
-        for _round in range(3):
-            for family in BUILD_FAMILIES:
-                bump(meter, "index_ops")
-                value = str(row.get(FIELD[family], "")).strip()
-                cell = self._stats.get((family, value))
-                if cell is None:
-                    cell = [0, 0]
-                    self._stats[(family, value)] = cell
-                cell[0] += 1
-                cell[1] += label
+        for family in FAMILIES:
+            bump(meter, "index_ops")
+            value = key_of(family, record)
+            cell = self._stats.get((family, value))
+            if cell is None:
+                cell = [0, 0]
+                self._stats[(family, value)] = cell
+            cell[0] += 1
+            cell[1] += label
 
     def examine(self, family, value, meter=None):
+        bump(meter, "index_probes")
         cell = self._stats.get((family, value))
         if cell is None:
             return {"n": 0, "f": 0}
@@ -100,17 +101,16 @@ class Index:
     def dump(self, meter=None):
         cells = [[family, value, cell[0], cell[1]]
                  for (family, value), cell in sorted(self._stats.items())]
-        payload = {"records": self.records, "cells": cells}
-        return HEADER + json.dumps(payload, ensure_ascii=False,
+        return HEADER + json.dumps(cells, ensure_ascii=False,
                                    separators=(",", ":")).encode("utf-8")
 
     @classmethod
     def load(cls, data):
         if not data.startswith(HEADER):
             raise ValueError("bad index header")
-        payload = json.loads(data[len(HEADER):].decode("utf-8"))
+        cells = json.loads(data[len(HEADER):].decode("utf-8"))
         instance = cls()
-        instance.records = list(payload.get("records", []))
-        for family, value, n, f in payload.get("cells", []):
+        for family, value, n, f in cells:
             instance._stats[(family, value)] = [int(n), int(f)]
+        instance.version = 1
         return instance
